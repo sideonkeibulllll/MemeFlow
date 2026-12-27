@@ -13,3 +13,8 @@ preview/
 # 克隆后从旧版素材目录把图片拷到 app/src/full/assets/assets/ 再跑 build_all.ps1 即可
 app/src/full/assets/assets/
 app/src/full/assets/lite/
+
+# 标注工作区：Emoji 素材库（约 860MB）、全量镜像与原始素材包不入库，只把脚本入库
+labeling/Emoji/
+labeling/assets/
+labeling/raw_pack/
