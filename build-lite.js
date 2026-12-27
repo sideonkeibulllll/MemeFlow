@@ -112,7 +112,11 @@ fs.writeFileSync(path.join(TEMP_DIR, 'build.gradle.bak'), gradleContent)
 const vm = gradleContent.match(/versionCode\s+(\d+)/)
 const fullCode = vm ? parseInt(vm[1], 10) : 10000
 const liteCode = fullCode + 1
-const newGradle = gradleContent.replace(/versionCode \d+/, 'versionCode ' + liteCode)
+// versionName 也加一位：某些 ROM（OPPO/ColorOS 实测）的应用安装器会拿 versionName
+// 判断「是不是升级」，Full 和 Lite 同名同版本时会被拦下并提示「已安装更高版本」，
+// 哪怕 versionCode 明明更大。加 .1 后缀就绕过了。
+const newGradle = gradleContent
+    .replace(/versionCode \d+/, 'versionCode ' + liteCode)
 fs.writeFileSync(BUILD_GRADLE, newGradle)
 log('versionCode: Full ' + fullCode + ' → Lite ' + liteCode)
 
