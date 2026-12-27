@@ -1,0 +1,77 @@
+plugins {
+    id 'com.android.application'
+    id 'org.jetbrains.kotlin.android'
+    id 'org.jetbrains.kotlin.plugin.compose'
+}
+
+android {
+    namespace 'com.meme.random'
+    compileSdk 36
+
+    defaultConfig {
+        applicationId "com.meme.random"
+        minSdk 26
+        targetSdk 36
+        versionName "2.0.4"
+    }
+
+    // Full：带 1988 张出厂图 + 内嵌 Lite 安装包；Lite：只有代码与索引，靠 Full 复制好的图库运行。
+    // versionCode 规则：2.0.0 → Full 22000 / Lite 22001；每升一个小版本 Full +10、Lite 再 +1。
+    // 保证 Lite 能覆盖 Full、下一版 Full 又能覆盖回来。
+    flavorDimensions "edition"
+    productFlavors {
+        full {
+            dimension "edition"
+            versionCode 22040
+        }
+        lite {
+            dimension "edition"
+            versionCode 22041
+        }
+    }
+
+    buildTypes {
+        release {
+            minifyEnabled false
+            proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+
+    kotlinOptions {
+        jvmTarget = '17'
+    }
+
+    buildFeatures {
+        compose true
+    }
+
+    androidResources {
+        noCompress += ['jpg', 'jpeg', 'png', 'gif', 'webp', 'apk']
+    }
+
+    packaging {
+        resources {
+            excludes += '/META-INF/{AL2.0,LGPL2.1}'
+        }
+    }
+}
+
+dependencies {
+    implementation platform('androidx.compose:compose-bom:2025.10.01')
+    implementation 'androidx.activity:activity-compose:1.11.0'
+    implementation 'androidx.core:core-ktx:1.16.0'
+    implementation 'androidx.compose.ui:ui'
+    implementation 'androidx.compose.ui:ui-graphics'
+    implementation 'androidx.compose.foundation:foundation'
+    implementation 'androidx.compose.material3:material3'
+    implementation 'androidx.compose.material:material-ripple'
+    implementation 'io.coil-kt:coil-compose:2.7.0'
+    implementation 'io.coil-kt:coil-gif:2.7.0'
+    implementation 'androidx.sharetarget:sharetarget:1.2.0'
+    debugImplementation 'androidx.compose.ui:ui-tooling'
+}

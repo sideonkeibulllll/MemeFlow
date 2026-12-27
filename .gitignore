@@ -1,0 +1,15 @@
+.gradle/
+.kotlin/
+build/
+app/build/
+local.properties
+*.iml
+.idea/
+preview/
+*.apk
+.screenshots/
+
+# 出厂图（约 190MB）与内嵌 Lite 包体积过大不入库，和旧仓库一样单独存放；
+# 克隆后从旧版素材目录把图片拷到 app/src/full/assets/assets/ 再跑 build_all.ps1 即可
+app/src/full/assets/assets/
+app/src/full/assets/lite/
