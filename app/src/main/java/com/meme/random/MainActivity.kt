@@ -45,14 +45,13 @@ class MainActivity : ComponentActivity() {
             .build()
         controller = MemeFlowController(applicationContext, files, imageLoader)
 
-        createShareShortcut()
-
         setContent {
             MemeFlowApp(controller)
         }
 
         // 每次启动都做一次增量同步（内部按 memes.json 指纹判断，没变立刻返回），再检查内嵌 Lite 包
         Thread {
+            createShareShortcut()
             val copied = files.syncAssets()
             if (copied > 0) {
                 runOnUiThread { controller.onLibrarySynced() }

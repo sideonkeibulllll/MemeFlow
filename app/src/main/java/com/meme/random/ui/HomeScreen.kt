@@ -38,6 +38,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.material3.ripple
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -51,6 +52,8 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -59,6 +62,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil.ImageLoader
 import coil.compose.AsyncImage
+import coil.request.ImageRequest
 import com.meme.random.data.CellInfo
 import com.meme.random.data.GridConfig
 import com.meme.random.data.MemeFilter
@@ -237,6 +241,8 @@ private fun GridArea(controller: MemeFlowController, modifier: Modifier = Modifi
                 // 图片在方格内正比例缩放（Fit，不裁切不溢出），尽量把图放大；
                 // 格与格之间用 1dp 发丝线隔开，方便一眼分清边界。
                 val cell = minOf(maxWidth / config.cols, maxHeight / config.rows)
+                val cellPx = with(LocalDensity.current) { cell.roundToPx().coerceAtLeast(1) }
+                LaunchedEffect(cellPx) { controller.setCellPixelSize(cellPx) }
                 Box(
                     modifier = Modifier
                         .align(Alignment.Center)
@@ -253,6 +259,7 @@ private fun GridArea(controller: MemeFlowController, modifier: Modifier = Modifi
                                         cell = cellInfo,
                                         showInfo = controller.showCellInfo,
                                         file = cellInfo.name?.let { controller.fileFor(it) },
+                                        cellPx = cellPx,
                                         imageLoader = controller.imageLoader,
                                         index = index,
                                         onTap = { controller.shareMeme(index) },
@@ -363,6 +370,7 @@ private fun GridCell(
     cell: CellInfo,
     showInfo: Boolean,
     file: File?,
+    cellPx: Int,
     imageLoader: ImageLoader,
     index: Int,
     onTap: () -> Unit,
@@ -370,8 +378,18 @@ private fun GridCell(
     modifier: Modifier = Modifier,
 ) {
     val c = LocalQ.current
+    val context = LocalContext.current
     val haptics = LocalHapticFeedback.current
     var pressed by remember { mutableStateOf(false) }
+    val imageRequest = remember(file, cellPx) {
+        file?.let {
+            ImageRequest.Builder(context)
+                .data(it)
+                .size(cellPx, cellPx)
+                .crossfade(false)
+                .build()
+        }
+    }
     val scale by animateFloatAsState(
         targetValue = if (pressed) 0.965f else 1f,
         animationSpec = spring(dampingRatio = 0.55f, stiffness = 1200f),
@@ -427,9 +445,9 @@ private fun GridCell(
             },
         contentAlignment = Alignment.Center,
     ) {
-        if (cell.name != null && file != null) {
+        if (cell.name != null && file != null && imageRequest != null) {
             AsyncImage(
-                model = file,
+                model = imageRequest,
                 imageLoader = imageLoader,
                 contentDescription = "表情包 ${cell.name}",
                 contentScale = ContentScale.Fit,

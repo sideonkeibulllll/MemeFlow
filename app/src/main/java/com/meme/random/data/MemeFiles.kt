@@ -84,17 +84,27 @@ class MemeFiles(context: Context) {
         }
     }
 
-    /** 启动读索引：最多 20 次 × 500 ms；仍为空则全盘重建索引。 */
+    /** 启动读索引：优先直接读；索引缺失且目录里有图时才短暂等待同步线程，仍为空则全盘重建。 */
     fun loadMemes(): List<String> {
         try {
             memeDir.mkdirs()
         } catch (_: Exception) {
         }
+        readIndexOnce()?.let { return it }
+        val hasImages = try {
+            memeDir.listFiles()?.any { f ->
+                if (f.isDirectory) f.listFiles()?.any { it.isFile && isImageName(it.name) } == true
+                else f.isFile && isImageName(f.name)
+            } ?: false
+        } catch (_: Exception) {
+            false
+        }
+        if (!hasImages) return emptyList()
         for (attempt in 0 until 20) {
             val list = readIndexOnce()
             if (!list.isNullOrEmpty()) return list
             try {
-                Thread.sleep(500)
+                Thread.sleep(250)
             } catch (_: InterruptedException) {
                 break
             }
@@ -236,6 +246,16 @@ class MemeFiles(context: Context) {
     fun syncAssets(): Int {
         try {
             migrateFolderNames()
+            // Lite 包没有图片资源：先列 assets 判断，避免每次启动都解析 memes.json
+            val assetEntries = try {
+                app.assets.list("assets")
+            } catch (_: Exception) {
+                null
+            }
+            if (assetEntries == null || assetEntries.none { isImageName(it) }) {
+                Log.d(TAG, "assets 里没有图片 (Lite 版)，跳过同步")
+                return 0
+            }
             val memesJsonStr = readAssetText("assets/memes.json") ?: return 0
             val wanted = LinkedHashSet<String>()
             try {
@@ -249,14 +269,6 @@ class MemeFiles(context: Context) {
                 return 0
             }
             if (wanted.isEmpty()) return 0
-
-            // Lite 包没有图片资源：第一个文件打不开就跳过同步
-            try {
-                app.assets.open("assets/" + wanted.first()).close()
-            } catch (e: Exception) {
-                Log.d(TAG, "assets 里没有图片 (Lite 版)，跳过同步")
-                return 0
-            }
 
             val hash = md5Hex(memesJsonStr + "#" + wanted.size)
             if (hash == prefs.getString("assets_hash_v3", "") && indexFile.exists()) {
@@ -354,25 +366,43 @@ class MemeFiles(context: Context) {
             return
         }
         try {
-            val liteDir = File(app.cacheDir, "lite")
-            liteDir.mkdirs()
-            val liteApk = File(liteDir, "app-lite.apk")
-            app.assets.open("lite/app-lite.apk").use { ins ->
-                FileOutputStream(liteApk).use { out -> ins.copyTo(out, 8192) }
+            val selfCode = try {
+                PackageInfoCompat.getLongVersionCode(app.packageManager.getPackageInfo(app.packageName, 0))
+            } catch (_: Exception) {
+                -1L
             }
-            try {
-                val liteInfo = app.packageManager.getPackageArchiveInfo(liteApk.absolutePath, 0)
-                val selfInfo = app.packageManager.getPackageInfo(app.packageName, 0)
-                if (liteInfo != null && selfInfo != null) {
-                    val liteCode = PackageInfoCompat.getLongVersionCode(liteInfo)
-                    val selfCode = PackageInfoCompat.getLongVersionCode(selfInfo)
+            val liteDir = File(app.cacheDir, "lite")
+            val liteApk = File(liteDir, "app-lite.apk")
+            val cachedFor = prefs.getLong("lite_cached_for_code", -1L)
+            val cachedCode = prefs.getLong("lite_cached_code", -1L)
+            var liteCode = -1L
+            if (liteApk.exists() && cachedFor == selfCode && cachedCode > 0) {
+                liteCode = cachedCode
+                if (liteCode <= selfCode) {
+                    Log.d(TAG, "跳过安装: 内嵌 Lite 版本 $liteCode 不高于当前 $selfCode")
+                    return
+                }
+            } else {
+                liteDir.mkdirs()
+                app.assets.open("lite/app-lite.apk").use { ins ->
+                    FileOutputStream(liteApk).use { out -> ins.copyTo(out, 8192) }
+                }
+                try {
+                    val liteInfo = app.packageManager.getPackageArchiveInfo(liteApk.absolutePath, 0)
+                    if (liteInfo != null) liteCode = PackageInfoCompat.getLongVersionCode(liteInfo)
+                } catch (e: Exception) {
+                    Log.w(TAG, "版本校验失败，继续尝试安装: ${e.message}")
+                }
+                if (liteCode > 0) {
+                    prefs.edit()
+                        .putLong("lite_cached_for_code", selfCode)
+                        .putLong("lite_cached_code", liteCode)
+                        .apply()
                     if (liteCode <= selfCode) {
                         Log.d(TAG, "跳过安装: 内嵌 Lite 版本 $liteCode 不高于当前 $selfCode")
                         return
                     }
                 }
-            } catch (e: Exception) {
-                Log.w(TAG, "版本校验失败，继续尝试安装: ${e.message}")
             }
             Handler(Looper.getMainLooper()).post {
                 try {

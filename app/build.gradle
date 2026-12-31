@@ -12,7 +12,7 @@ android {
         applicationId "com.meme.random"
         minSdk 26
         targetSdk 36
-        versionName "2.0.4"
+        versionName "2.0.5"
     }
 
     // Full：带 1988 张出厂图 + 内嵌 Lite 安装包；Lite：只有代码与索引，靠 Full 复制好的图库运行。
@@ -22,11 +22,11 @@ android {
     productFlavors {
         full {
             dimension "edition"
-            versionCode 22040
+            versionCode 22050
         }
         lite {
             dimension "edition"
-            versionCode 22041
+            versionCode 22051
         }
     }
 

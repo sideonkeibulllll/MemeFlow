@@ -5,14 +5,18 @@ import android.content.SharedPreferences
 import com.meme.random.theme.DEFAULT_ACCENT
 import com.meme.random.theme.ModeSetting
 import org.json.JSONObject
+import java.io.File
 
 /**
  * 持久化层：键名沿用旧版 localStorage 的六个 key，外加外观主题。
+ * tags 数据量最大（约 2000 条 AI 标注），单独存文件，避免每次读 SharedPreferences 都解析整包 XML。
  * 读写全部 try/catch，解析失败回退空对象/默认值。
  */
 class Store(context: Context) {
+    private val appContext = context.applicationContext
     private val prefs: SharedPreferences =
-        context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    private val tagsFile: File = File(appContext.filesDir, "meme-tags.json")
 
     fun loadWeights(): MutableMap<String, Int> = try {
         prefs.getString("meme-weights", null)?.let { JsonCodec.weightsFromJson(JSONObject(it)) } ?: LinkedHashMap()
@@ -27,15 +31,46 @@ class Store(context: Context) {
         }
     }
 
-    fun loadTags(): MutableMap<String, MemeTag> = try {
-        prefs.getString("meme-tags", null)?.let { JsonCodec.tagsFromJson(JSONObject(it)) } ?: LinkedHashMap()
-    } catch (e: Exception) {
-        LinkedHashMap()
+    fun loadTags(): MutableMap<String, MemeTag> {
+        readTagsFromFile()?.let { return it }
+        val legacy = try {
+            prefs.getString("meme-tags", null)
+        } catch (_: Exception) {
+            null
+        } ?: return LinkedHashMap()
+        val parsed = try {
+            JsonCodec.tagsFromJson(JSONObject(legacy))
+        } catch (_: Exception) {
+            return LinkedHashMap()
+        }
+        saveTags(parsed)
+        if (tagsFile.exists()) {
+            prefs.edit().remove("meme-tags").apply()
+        }
+        return parsed
     }
 
+    private fun readTagsFromFile(): MutableMap<String, MemeTag>? = try {
+        if (tagsFile.exists()) {
+            JsonCodec.tagsFromJson(JSONObject(tagsFile.readText(Charsets.UTF_8)))
+        } else {
+            null
+        }
+    } catch (_: Exception) {
+        null
+    }
+
+    /** 同步写文件；调用方负责放到 IO 线程。加锁避免并发写同一个临时文件。 */
+    @Synchronized
     fun saveTags(map: Map<String, MemeTag>) {
         try {
-            prefs.edit().putString("meme-tags", JsonCodec.tagsToJson(map).toString()).apply()
+            val text = JsonCodec.tagsToJson(map).toString()
+            val tmp = File(tagsFile.parentFile, tagsFile.name + ".tmp")
+            tmp.writeText(text, Charsets.UTF_8)
+            if (!tmp.renameTo(tagsFile)) {
+                tmp.copyTo(tagsFile, overwrite = true)
+                tmp.delete()
+            }
         } catch (_: Exception) {
         }
     }
@@ -122,6 +157,15 @@ class Store(context: Context) {
 
     fun saveAssetsState(hash: String) {
         prefs.edit().putString("assets_hash_v3", hash).putBoolean("assets_copied", true).apply()
+    }
+
+    // ---- persona 合并签名：资源版本没变且没有新图时跳过整轮解析 ----
+    fun personaAssetSig(): String = prefs.getString("persona_asset_sig", "") ?: ""
+
+    fun personaNamesSig(): String = prefs.getString("persona_names_sig", "") ?: ""
+
+    fun savePersonaSignatures(assetSig: String, namesSig: String) {
+        prefs.edit().putString("persona_asset_sig", assetSig).putString("persona_names_sig", namesSig).apply()
     }
 
     companion object {

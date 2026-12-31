@@ -15,6 +15,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
+import androidx.core.content.pm.PackageInfoCompat
 import coil.ImageLoader
 import coil.request.ImageRequest
 import com.meme.random.data.CellInfo
@@ -22,6 +23,7 @@ import com.meme.random.data.GridConfig
 import com.meme.random.data.JsonCodec
 import com.meme.random.data.MemeFiles
 import com.meme.random.data.MemeFilter
+import com.meme.random.data.MemeRecommender
 import com.meme.random.data.MemeTag
 import com.meme.random.data.MemeUsage
 import com.meme.random.data.PersonaIndex
@@ -42,7 +44,6 @@ import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
-import kotlin.random.Random
 
 enum class Sheet { None, Search, Settings, TagEdit }
 
@@ -136,18 +137,40 @@ class MemeFlowController(
     // ---------------- 内部状态 ----------------
     private val pageHistory = ArrayList<List<String?>>()
     private var sortPageOffset = 0
-    private var personaIndex: PersonaIndex = PersonaIndex()
+    private val recommender = MemeRecommender()
     private val preloadQueue = ArrayDeque<List<String?>>()
     private var isPreloading = false
+    private var cellPixelSize = 0
+    private val lastShownAt = HashMap<String, Long>()
     private var lastGoBackTime = 0L
 
     companion object {
         const val MAX_HISTORY = 10
-        const val PRELOAD_PAGE_SIZE = 20
-        const val PRELOAD_REFILL_THRESHOLD = 10
-        const val PRELOAD_REFILL_COUNT = 10
+        const val PRELOAD_AHEAD = 2
         const val LONG_PRESS_MS = 500L
+        private const val PRELOAD_DELAY_MS = 200L
+        private const val PERSONA_MERGE_DELAY_MS = 400L
+        private val NEW_NAME_RE = Regex("_[0-9a-f]{8}\\.", RegexOption.IGNORE_CASE)
+        private val HASH_PREFIX_RE = Regex("^([0-9a-f]{8})[0-9a-f]{24}\\.", RegexOption.IGNORE_CASE)
     }
+
+    private data class LoadedState(
+        val weights: Map<String, Int>,
+        val tags: Map<String, MemeTag>,
+        val usage: MutableMap<String, MemeUsage>,
+        val starred: Set<String>,
+        val gridConfig: GridConfig,
+        val showCellInfo: Boolean,
+        val accentId: String,
+        val mode: ModeSetting,
+        val memes: List<String>,
+    )
+
+    private data class PersonaMergeResult(
+        val baseTags: Map<String, MemeTag>,
+        val mergedTags: Map<String, MemeTag>?,
+        val aiEntries: Map<String, MemeTag>,
+    )
 
     fun fileFor(name: String): File = File(files.memeDir, name)
 
@@ -156,25 +179,47 @@ class MemeFlowController(
     fun start() {
         if (started) return
         started = true
-        weights = store.loadWeights()
-        tags = store.loadTags()
-        usage = store.loadUsage()
-        starred = store.loadStarred()
-        gridConfig = store.loadGridConfig().clamped()
-        showCellInfo = store.loadShowCellInfo()
-        accentId = store.loadAccent().let { id -> if (ACCENTS.any { it.id == id }) id else ACCENTS.first().id }
-        modeSetting = store.loadMode()
-
+        val startAt = System.currentTimeMillis()
         scope.launch {
-            val list = withContext(Dispatchers.IO) { files.loadMemes() }
-            memes = list
-            personaIndex = withContext(Dispatchers.IO) { files.loadPersona() }
-            mergePersonaIntoTags()
+            val loaded = withContext(Dispatchers.IO) {
+                val loadedWeights = store.loadWeights()
+                val loadedTags = store.loadTags()
+                val loadedUsage = store.loadUsage()
+                val loadedStarred = store.loadStarred()
+                val loadedGrid = store.loadGridConfig().clamped()
+                val loadedShowInfo = store.loadShowCellInfo()
+                val loadedAccent = store.loadAccent()
+                val loadedMode = store.loadMode()
+                val loadedMemes = files.loadMemes()
+                LoadedState(
+                    loadedWeights, loadedTags, loadedUsage, loadedStarred,
+                    loadedGrid, loadedShowInfo, loadedAccent, loadedMode, loadedMemes,
+                )
+            }
+            weights = loaded.weights
+            tags = loaded.tags
+            usage = loaded.usage
+            starred = loaded.starred
+            gridConfig = loaded.gridConfig
+            showCellInfo = loaded.showCellInfo
+            accentId = loaded.accentId.let { id -> if (ACCENTS.any { it.id == id }) id else ACCENTS.first().id }
+            modeSetting = loaded.mode
+            memes = loaded.memes
+
             renderGrid()
             refreshAll()
             initializing = false
-            delay(500)
-            if (memes.isNotEmpty()) preloadPages(PRELOAD_PAGE_SIZE)
+            Log.d("MemeFlow", "冷启动首屏就绪: ${System.currentTimeMillis() - startAt}ms, ${memes.size} 张")
+
+            // 首屏出来后再做低优先级的事：预热下一页图片、补做人格标注合并
+            scope.launch {
+                delay(PRELOAD_DELAY_MS)
+                ensurePreload()
+            }
+            scope.launch {
+                delay(PERSONA_MERGE_DELAY_MS)
+                ensurePersonaMerged()
+            }
         }
     }
 
@@ -188,15 +233,19 @@ class MemeFlowController(
         scope.launch {
             val list = withContext(Dispatchers.IO) { files.loadMemes() }
             memes = list
-            personaIndex = withContext(Dispatchers.IO) { files.loadPersona() }
-            mergePersonaIntoTags()
             filter = null
             sortPageOffset = 0
             preloadQueue.clear()
             renderGrid()
             refreshAll()
-            delay(500)
-            if (memes.isNotEmpty()) preloadPages(PRELOAD_PAGE_SIZE)
+            scope.launch {
+                delay(PRELOAD_DELAY_MS)
+                ensurePreload()
+            }
+            scope.launch {
+                delay(PERSONA_MERGE_DELAY_MS)
+                ensurePersonaMerged()
+            }
         }
     }
 
@@ -241,8 +290,22 @@ class MemeFlowController(
 
     private fun applyPage(page: List<String?>) {
         val total = gridConfig.total
-        for (i in 0 until total) currentNames[i] = page.getOrNull(i)
+        val now = System.currentTimeMillis()
+        for (i in 0 until total) {
+            val name = page.getOrNull(i)
+            currentNames[i] = name
+            if (name != null) lastShownAt[name] = now
+        }
         cells = List(total) { i -> cellOf(currentNames[i]) }
+    }
+
+    /** 网格单格边长（像素）：预热图片按这个尺寸解码，和 AsyncImage 的请求尺寸保持一致。 */
+    fun setCellPixelSize(px: Int) {
+        if (px <= 0 || px == cellPixelSize) return
+        cellPixelSize = px
+        if (preloadQueue.isNotEmpty()) {
+            for (page in preloadQueue) for (n in page) if (n != null) warmImage(n)
+        }
     }
 
     fun refreshAll() {
@@ -258,14 +321,18 @@ class MemeFlowController(
             applyPage(List(total) { i -> sorted.getOrNull(i) })
         } else {
             val pre = takePreloadPage()
-            val page = if (pre != null && pre.size == total) pre else generateRandomPage(total)
+            val page = if (pre != null && pre.size == total) {
+                pre
+            } else {
+                generateRandomPage(total, currentExcludeSet())
+            }
             applyPage(page)
         }
         saveCurrentPageToHistory()
         if (f !is MemeFilter.Sort) {
             scope.launch {
-                delay(100)
-                checkAndRefillPreload()
+                delay(120)
+                ensurePreload()
             }
         }
     }
@@ -281,44 +348,42 @@ class MemeFlowController(
         goBackPage()
     }
 
-    // ---------------- 随机算法 ----------------
+    // ---------------- 推荐算法 ----------------
 
-    private fun getRandomMeme(useWeight: Boolean): String? {
-        val f = filter
-        val pool: List<String> = when (f) {
-            is MemeFilter.Category -> memes.filter { tags[it]?.category == f.value }
-            is MemeFilter.Sort -> return null
-            null -> memes
-        }
-        if (pool.isEmpty()) return null
-        if (useWeight && weights.isNotEmpty()) {
-            var total = 0L
-            for (m in pool) total += (weights[m] ?: 1)
-            var r = Random.nextDouble() * total
-            for (m in pool) {
-                r -= (weights[m] ?: 1)
-                if (r <= 0) return m
-            }
-        }
-        return pool[Random.nextInt(pool.size)]
+    private fun currentExcludeSet(): Set<String> {
+        val set = HashSet<String>()
+        for (n in currentNames) if (n != null) set.add(n)
+        for (page in preloadQueue) for (n in page) if (n != null) set.add(n)
+        return set
     }
 
-    private fun generateRandomPage(count: Int): List<String?> {
-        val hasPureRandom = count > 3 && filter == null
-        val seen = HashSet<String>()
-        val page = ArrayList<String?>(count)
-        for (i in 0 until count) {
-            val useWeight = !(hasPureRandom && i == 0)
-            var meme = getRandomMeme(useWeight)
-            var guard = 0
-            while (meme != null && meme in seen && guard < 10) {
-                meme = getRandomMeme(useWeight)
-                guard++
-            }
-            if (meme != null) seen.add(meme)
-            page.add(meme)
+    private fun generateRandomPage(
+        count: Int,
+        exclude: Set<String>,
+        memesSnapshot: List<String> = memes,
+        filterSnapshot: MemeFilter? = filter,
+        weightsSnapshot: Map<String, Int> = weights,
+        usageSnapshot: Map<String, MemeUsage> = usage,
+        tagsSnapshot: Map<String, MemeTag> = tags,
+        lastShownSnapshot: Map<String, Long> = lastShownAt,
+        now: Long = System.currentTimeMillis(),
+    ): List<String?> {
+        val pool: List<String> = when (filterSnapshot) {
+            is MemeFilter.Category -> memesSnapshot.filter { tagsSnapshot[it]?.category == filterSnapshot.value }
+            is MemeFilter.Sort -> return List(count) { null }
+            null -> memesSnapshot
         }
-        return page
+        if (pool.isEmpty()) return List(count) { null }
+        return recommender.recommendPage(
+            pool = pool,
+            count = count,
+            weights = weightsSnapshot,
+            usage = usageSnapshot,
+            tags = tagsSnapshot,
+            lastShown = lastShownSnapshot,
+            exclude = exclude,
+            now = now,
+        )
     }
 
     private fun getSortedMemes(sortType: String, count: Int): List<String> {
@@ -396,38 +461,51 @@ class MemeFlowController(
     // ---------------- 预加载 ----------------
 
     private fun warmImage(name: String) {
+        val px = cellPixelSize
+        if (px <= 0) return
         try {
-            val req = ImageRequest.Builder(app).data(fileFor(name)).build()
+            val req = ImageRequest.Builder(app)
+                .data(fileFor(name))
+                .size(px, px)
+                .crossfade(false)
+                .build()
             imageLoader.enqueue(req)
         } catch (_: Exception) {
         }
     }
 
-    private fun preloadPages(pageCount: Int) {
+    /** 只保留后续 PRELOAD_AHEAD 页；生成放后台线程，预热按格子尺寸解码。 */
+    private fun ensurePreload() {
         if (isPreloading || memes.isEmpty()) return
+        if (filter is MemeFilter.Sort) return
         isPreloading = true
         scope.launch {
             try {
-                val gridSize = gridConfig.total
-                repeat(pageCount) {
-                    val names = generateRandomPage(gridSize)
-                    if (names.any { it != null }) {
-                        preloadQueue.addLast(names)
-                        for (n in names) if (n != null) warmImage(n)
+                while (preloadQueue.size < PRELOAD_AHEAD) {
+                    val total = gridConfig.total
+                    val exclude = currentExcludeSet()
+                    val memesSnapshot = memes
+                    val filterSnapshot = filter
+                    val weightsSnapshot = weights
+                    val usageSnapshot = HashMap(usage)
+                    val tagsSnapshot = tags
+                    val shownSnapshot = HashMap(lastShownAt)
+                    val now = System.currentTimeMillis()
+                    val page = withContext(Dispatchers.Default) {
+                        generateRandomPage(
+                            total, exclude, memesSnapshot, filterSnapshot,
+                            weightsSnapshot, usageSnapshot, tagsSnapshot, shownSnapshot, now,
+                        )
                     }
+                    if (page.none { it != null }) break
+                    preloadQueue.addLast(page)
+                    for (n in page) if (n != null) warmImage(n)
                 }
             } catch (e: Exception) {
                 Log.w("MemeFlow", "预加载失败: ${e.message}")
             } finally {
                 isPreloading = false
             }
-        }
-    }
-
-    private fun checkAndRefillPreload() {
-        if (isPreloading) return
-        if (preloadQueue.size <= PRELOAD_REFILL_THRESHOLD) {
-            preloadPages(PRELOAD_REFILL_COUNT)
         }
     }
 
@@ -563,7 +641,9 @@ class MemeFlowController(
             next.remove(st.name)
         }
         tags = next
-        store.saveTags(next)
+        scope.launch {
+            withContext(Dispatchers.IO) { store.saveTags(next) }
+        }
         val i = st.index
         if (i in cells.indices && currentNames.getOrNull(i) == st.name) {
             cells = cells.toMutableList().also { it[i] = cellOf(st.name) }
@@ -647,6 +727,7 @@ class MemeFlowController(
         }
         filter = MemeFilter.Category(category)
         sortPageOffset = 0
+        preloadQueue.clear()
         closeSearch()
         if (n < 6) toast("这个状态只有 $n 张")
         refreshAll()
@@ -655,6 +736,7 @@ class MemeFlowController(
     fun selectSort(sort: String) {
         filter = MemeFilter.Sort(sort)
         sortPageOffset = 0
+        preloadQueue.clear()
         closeSearch()
         refreshAll()
     }
@@ -662,6 +744,7 @@ class MemeFlowController(
     fun clearFilter() {
         filter = null
         sortPageOffset = 0
+        preloadQueue.clear()
         refreshAll()
     }
 
@@ -699,8 +782,8 @@ class MemeFlowController(
         refreshAll()
         sheet = Sheet.None
         scope.launch {
-            delay(500)
-            if (memes.isNotEmpty()) preloadPages(PRELOAD_PAGE_SIZE)
+            delay(PRELOAD_DELAY_MS)
+            ensurePreload()
         }
     }
 
@@ -710,20 +793,16 @@ class MemeFlowController(
 
     // ================================================================ 人格标注合并
 
-    private fun isPersonaReady(): Boolean =
-        !personaIndex.fallback && personaIndex.items.isNotEmpty()
-
-    private fun lookupPersona(name: String): PersonaRecord? {
-        if (personaIndex.items.isEmpty()) return null
-        personaIndex.items[name]?.let { return it }
+    private fun lookupPersona(name: String, index: PersonaIndex): PersonaRecord? {
+        if (index.items.isEmpty()) return null
+        index.items[name]?.let { return it }
         val base = name.substringAfterLast('/')
-        personaIndex.items[base]?.let { return it }
-        val m = Regex("_([0-9a-f]{8})\\.", RegexOption.IGNORE_CASE).find(base)
-            ?: Regex("^([0-9a-f]{8})[0-9a-f]{24}\\.", RegexOption.IGNORE_CASE).find(base)
+        index.items[base]?.let { return it }
+        val m = NEW_NAME_RE.find(base) ?: HASH_PREFIX_RE.find(base)
         val hash8 = m?.groupValues?.getOrNull(1)?.lowercase()
         if (hash8 != null) {
-            val target = personaIndex.hash[hash8]
-            if (target != null) personaIndex.items[target]?.let { return it }
+            val target = index.hash[hash8]
+            if (target != null) index.items[target]?.let { return it }
         }
         return null
     }
@@ -741,14 +820,87 @@ class MemeFlowController(
         return best
     }
 
-    private fun mergePersonaIntoTags() {
-        if (!isPersonaReady()) return
+    private fun namesHash(names: List<String>): String {
+        var h = 1125899906842597L
+        for (n in names) {
+            for (ch in n) h = 31 * h + ch.code
+            h = 31 * h + 1
+        }
+        return "${names.size}:$h"
+    }
+
+    /** 首屏出来后调用；只在应用版本变化或图库名单变化时真正干活，并且全部在 IO 线程完成。 */
+    private fun ensurePersonaMerged() {
+        if (memes.isEmpty()) return
+        scope.launch {
+            val res = withContext(Dispatchers.IO) { mergePersonaIfNeeded() }
+            val merged = res.mergedTags ?: return@launch
+            val current = tags
+            if (current === res.baseTags) {
+                tags = merged
+            } else {
+                // 合并期间用户改过标签：保留用户改动，只补 AI 条目
+                val next = current.toMutableMap()
+                var changed = false
+                for ((k, v) in res.aiEntries) {
+                    val cur = next[k]
+                    if (cur == null || (cur.src != "user" && cur != v)) {
+                        next[k] = v
+                        changed = true
+                    }
+                }
+                if (changed) {
+                    tags = next
+                    scope.launch { withContext(Dispatchers.IO) { store.saveTags(next) } }
+                }
+            }
+            if (currentNames.isNotEmpty()) {
+                cells = List(gridConfig.total) { i -> cellOf(currentNames.getOrNull(i)) }
+            }
+        }
+    }
+
+    private fun mergePersonaIfNeeded(): PersonaMergeResult {
+        val names = memes
+        val assetSig = try {
+            PackageInfoCompat.getLongVersionCode(app.packageManager.getPackageInfo(app.packageName, 0)).toString()
+        } catch (_: Exception) {
+            "0"
+        }
+        val namesSig = namesHash(names)
+        val savedAsset = store.personaAssetSig()
+        val savedNames = store.personaNamesSig()
+        if (savedAsset == assetSig && savedNames == namesSig) {
+            return PersonaMergeResult(tags, null, emptyMap())
+        }
+
+        val personaChanged = savedAsset.isNotEmpty() && savedAsset != assetSig
+        val snapshot = tags
+        val needsWork = names.any { name ->
+            val cur = snapshot[name]
+            if (cur != null && cur.src == "user") false
+            else if (!personaChanged && cur != null && cur.src == "ai") false
+            else true
+        }
+        if (!needsWork) {
+            store.savePersonaSignatures(assetSig, namesSig)
+            return PersonaMergeResult(snapshot, null, emptyMap())
+        }
+
+        val persona = files.loadPersona()
+        if (persona.fallback || persona.items.isEmpty()) {
+            store.savePersonaSignatures(assetSig, namesSig)
+            return PersonaMergeResult(snapshot, null, emptyMap())
+        }
+
+        val next = snapshot.toMutableMap()
+        val aiEntries = HashMap<String, MemeTag>()
         var changed = false
-        val next = tags.toMutableMap()
-        for (name in memes) {
+        for (name in names) {
             val cur = next[name]
             if (cur != null && cur.src == "user") continue
-            val rec = lookupPersona(name) ?: continue
+            if (!personaChanged && cur != null && cur.src == "ai") continue
+            val rec = lookupPersona(name, persona) ?: continue
             val cat = rec.category ?: catFromScores(rec.scores)
             val text = rec.desc
             val tg = rec.tags
@@ -756,13 +908,13 @@ class MemeFlowController(
             val merged = MemeTag(text, cat, tg, "ai")
             if (merged != cur) {
                 next[name] = merged
+                aiEntries[name] = merged
                 changed = true
             }
         }
-        if (changed) {
-            tags = next
-            store.saveTags(next)
-        }
+        if (changed) store.saveTags(next)
+        store.savePersonaSignatures(assetSig, namesSig)
+        return PersonaMergeResult(snapshot, if (changed) next else null, aiEntries)
     }
 
     // ================================================================ ZIP 导入
@@ -782,8 +934,14 @@ class MemeFlowController(
                     renderGrid()
                     refreshAll()
                     toast("导入完成!")
-                    delay(500)
-                    if (memes.isNotEmpty()) preloadPages(PRELOAD_PAGE_SIZE)
+                    scope.launch {
+                        delay(PRELOAD_DELAY_MS)
+                        ensurePreload()
+                    }
+                    scope.launch {
+                        delay(PERSONA_MERGE_DELAY_MS)
+                        ensurePersonaMerged()
+                    }
                 } else {
                     toast("未找到可导入的图片")
                 }
@@ -851,8 +1009,9 @@ class MemeFlowController(
                     store.saveWeights(weights)
                 }
                 obj.optJSONObject("tags")?.let { t ->
-                    tags = tags + JsonCodec.tagsFromJson(t)
-                    store.saveTags(tags)
+                    val nextTags = tags + JsonCodec.tagsFromJson(t)
+                    tags = nextTags
+                    withContext(Dispatchers.IO) { store.saveTags(nextTags) }
                 }
                 obj.optJSONObject("usage")?.let { u ->
                     usage.putAll(JsonCodec.usageFromJson(u))
@@ -866,6 +1025,10 @@ class MemeFlowController(
                 preloadQueue.clear()
                 renderGrid()
                 refreshAll()
+                scope.launch {
+                    delay(PRELOAD_DELAY_MS)
+                    ensurePreload()
+                }
                 toast("配置已导入")
             } catch (e: Exception) {
                 if (e.message == "无效的配置文件格式") {
@@ -888,6 +1051,14 @@ class MemeFlowController(
                 preloadQueue.clear()
                 renderGrid()
                 refreshAll()
+                scope.launch {
+                    delay(PRELOAD_DELAY_MS)
+                    ensurePreload()
+                }
+                scope.launch {
+                    delay(PERSONA_MERGE_DELAY_MS)
+                    ensurePersonaMerged()
+                }
                 val dup = if (res.droppedCount > 0) "，去掉 ${res.droppedCount} 个重复副本" else ""
                 toast("索引已重新生成：${res.memes.size} 张$dup")
             } catch (e: Exception) {
@@ -906,6 +1077,14 @@ class MemeFlowController(
             preloadQueue.clear()
             renderGrid()
             refreshAll()
+            scope.launch {
+                delay(PRELOAD_DELAY_MS)
+                ensurePreload()
+            }
+            scope.launch {
+                delay(PERSONA_MERGE_DELAY_MS)
+                ensurePersonaMerged()
+            }
             toast("分享图片已导入到 [share] 文件夹")
         }
     }
